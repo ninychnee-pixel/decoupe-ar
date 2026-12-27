@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Découpe AR</title>
+<style>
+:root{--fond:#1d2b3a;--texte:#f2f5f7;--bouton:#ffd23f}
+body{margin:0;background:var(--fond);color:var(--texte);font:18px/1.4 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:16px}
+canvas#vue{width:100%;touch-action:none;cursor:crosshair;background:repeating-conic-gradient(#8a96a3 0 25%,#aab4bf 0 50%) 0 0/24px 24px}
+button,select,input::file-selector-button{font:inherit;padding:10px 16px;border:0;border-radius:8px;background:var(--bouton);color:#1d2b3a;margin:4px 4px 4px 0}
+label{display:block;margin:10px 0}
+input[type=range]{width:100%}
+</style>
+</head>
+<body>
+<main>
+<h1>Découpe AR</h1>
+<label>Choisis une vidéo <input type="file" id="fichier" accept="video/*"></label>
+<p>Vidéo originale</p>
+<div id="source"></div>
+<p>Découpe</p>
+<canvas id="vue" width="480" height="270"></canvas>
+<label>Outil
+<select id="outil"><option value="gomme">Effacer au pinceau</option><option value="garder">Restaurer au pinceau</option><option value="couleur">Retirer une couleur (touche l’image)</option></select></label>
+<label>Taille du pinceau <input type="range" id="taille" min="5" max="80" value="25"></label>
+<label>Tolérance de couleur <input type="range" id="tol" min="10" max="200" value="80"></label>
+<label>Début de la boucle <input type="range" id="debut" min="0" max="100" step="0.1" value="0"></label>
+<label>Fin de la boucle <input type="range" id="fin" min="0" max="100" step="0.1" value="100"></label>
+<p id="duree"></p>
+<button id="ici1">Couper avant ce moment</button>
+<button id="ici2">Couper après ce moment</button>
+<label>Type de boucle
+<select id="type"><option value="retour">Aller-retour</option><option value="fondu">Fondu enchaîné</option></select></label>
+<button id="creer">Créer la boucle</button>
+<button id="annuler">Revenir à la vidéo</button><br>
+<button id="sauver">Enregistrer l’extrait</button>
+<p><a id="lien" style="color:var(--bouton)"></a></p>
+<button id="lecture">Lecture / pause</button>
+<button id="reset">Tout restaurer</button>
+<button id="ar">Voir dans ma pièce</button>
+<p id="etat">Commence par choisir une vidéo.</p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const vue=$('vue'),ctx=vue.getContext('2d',{willReadFrequently:true});
+const masque=document.createElement('canvas'),mx=masque.getContext('2d');
+const video=document.createElement('video');
+video.muted=true;video.loop=true;video.playsInline=true;video.controls=true;
+video.setAttribute('playsinline','');video.style.width='100%';video.style.maxHeight='240px';
+$('source').append(video);
+let cle=null,peint=false,texture,session=null;
+
+$('fichier').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  video.src=URL.createObjectURL(f);
+  video.onloadedmetadata=()=>{
+    vue.width=masque.width=480;
+    vue.height=masque.height=Math.round(480*video.videoHeight/video.videoWidth);
+    cle=null;$('debut').value=0;$('fin').value=100;
+    if(texture){texture.dispose();texture.needsUpdate=true}
+    video.play().catch(()=>$('etat').textContent='Appuie sur « Lecture / pause » pour lancer la vidéo.');
+    $('etat').textContent='Vidéo chargée. Efface ce que tu ne veux pas garder.';
+  };
+  video.onerror=()=>$('etat').textContent='Cette vidéo ne se lit pas. Essaie un fichier MP4 (H.264).';
+};
+
+let sequence=null;
+function dessiner(){
+  if(!sequence&&video.readyState<2)return;
+  const src=sequence?sequence[Math.floor(performance.now()*.015)%sequence.length]:video;
+  const a=$('debut').value/100*video.duration,b=$('fin').value/100*video.duration;
+  if(!sequence&&b>a&&(video.currentTime<a-.1||video.currentTime>b))video.currentTime=a;
+  ctx.globalCompositeOperation='source-over';
+  ctx.clearRect(0,0,vue.width,vue.height);
+  ctx.drawImage(src,0,0,vue.width,vue.height);
+  if(cle){
+    const img=ctx.getImageData(0,0,vue.width,vue.height),d=img.data,t=+$('tol').value;
+    for(let i=0;i<d.length;i+=4)
+      if(Math.hypot(d[i]-cle[0],d[i+1]-cle[1],d[i+2]-cle[2])<t)d[i+3]=0;
+    ctx.putImageData(img,0,0);
+  }
+  ctx.globalCompositeOperation='destination-out';
+  ctx.drawImage(masque,0,0);
+  ctx.globalCompositeOperation='source-over';
+  if(texture)texture.needsUpdate=true;
+}
+
+function point(e){const r=vue.getBoundingClientRect();return[(e.clientX-r.left)*vue.width/r.width,(e.clientY-r.top)*vue.height/r.height]}
+function pinceau(e){
+  const[x,y]=point(e);
+  mx.globalCompositeOperation=$('outil').value==='gomme'?'source-over':'destination-out';
+  mx.beginPath();mx.arc(x,y,+$('taille').value,0,7);mx.fill();
+}
+vue.onpointerdown=e=>{
+  if($('outil').value==='couleur'){
+    const[x,y]=point(e);
+    const c=document.createElement('canvas');c.width=vue.width;c.height=vue.height;
+    const g=c.getContext('2d');g.drawImage(video,0,0,c.width,c.height);
+    cle=g.getImageData(x,y,1,1).data;
+  }else{peint=true;vue.setPointerCapture(e.pointerId);pinceau(e)}
+};
+vue.onpointermove=e=>{if(peint)pinceau(e)};
+vue.onpointerup=vue.onpointercancel=()=>peint=false;
+function temps(){
+  const d=video.duration||0;
+  $('duree').textContent=`Extrait gardé : de ${($('debut').value/100*d).toFixed(1)} s à ${($('fin').value/100*d).toFixed(1)} s`;
+}
+$('debut').oninput=$('fin').oninput=()=>{sequence=null;temps()};
+$('annuler').onclick=()=>{sequence=null;video.play()};
+video.addEventListener('emptied',()=>sequence=null);
+function image(t){return new Promise(ok=>{video.addEventListener('seeked',ok,{once:true});video.currentTime=t})}
+$('creer').onclick=async()=>{
+  const d=video.duration,a=$('debut').value/100*d,b=$('fin').value/100*d;
+  const n=Math.floor(Math.min(b-a,10)*15);
+  if(!(n>=6)){$('etat').textContent='Garde un extrait d’au moins une demi-seconde.';return}
+  $('creer').disabled=true;sequence=null;video.pause();
+  $('etat').textContent='Préparation de la boucle…';
+  const images=[];
+  for(let i=0;i<n;i++){
+    await image(a+.001+i/15);
+    images.push(await createImageBitmap(video,{resizeWidth:vue.width,resizeHeight:vue.height}));
+  }
+  if($('type').value==='retour')sequence=images.concat(images.slice(1,-1).reverse());
+  else{
+    const k=Math.min(8,Math.floor(n/3));
+    sequence=images.slice(k,n-k);
+    for(let i=0;i<k;i++){
+      const c=document.createElement('canvas');c.width=vue.width;c.height=vue.height;
+      const g=c.getContext('2d');g.drawImage(images[n-k+i],0,0);
+      g.globalAlpha=(i+1)/(k+1);g.drawImage(images[i],0,0);
+      sequence.push(c);
+    }
+  }
+  $('creer').disabled=false;
+  $('etat').textContent='Boucle prête'+(b-a>10?' (limitée aux 10 premières secondes).':'.');
+};
+
+video.addEventListener('loadeddata',temps);
+$('ici1').onclick=()=>{if(video.duration){sequence=null;$('debut').value=video.currentTime/video.duration*100;temps()}};
+$('ici2').onclick=()=>{if(video.duration){sequence=null;$('fin').value=video.currentTime/video.duration*100;temps()}};
+$('sauver').onclick=()=>{
+  const d=video.duration,a=$('debut').value/100*d,b=$('fin').value/100*d;
+  if(!(b>a)){$('etat').textContent='Choisis une vidéo et place le début avant la fin.';return}
+  if(!window.MediaRecorder){$('etat').textContent='Ce navigateur ne permet pas l’enregistrement.';return}
+  $('sauver').disabled=true;$('etat').textContent='Enregistrement en cours…';
+  video.pause();
+  const lancer=async()=>{
+    const morceaux=[],rec=new MediaRecorder(vue.captureStream(30));
+    rec.ondataavailable=e=>morceaux.push(e.data);
+    rec.onstop=()=>{
+      const blob=new Blob(morceaux,{type:rec.mimeType});
+      $('lien').href=URL.createObjectURL(blob);
+      $('lien').download='extrait.'+(rec.mimeType.includes('mp4')?'mp4':'webm');
+      $('lien').textContent='Télécharger l’extrait';
+      $('sauver').disabled=false;$('etat').textContent='Extrait prêt.';
+    };
+    if(!sequence)await video.play();rec.start();
+    setTimeout(()=>{rec.stop();video.pause()},sequence?sequence.length/15*3000:(b-a)*1000-50);
+  };
+  if(sequence)lancer();
+  else{video.addEventListener('seeked',lancer,{once:true});video.currentTime=a+.01}
+};
+$('lecture').onclick=()=>video.paused?video.play():video.pause();
+$('reset').onclick=()=>{cle=null;mx.clearRect(0,0,masque.width,masque.height)};
+
+(function boucle(){if(!session)dessiner();requestAnimationFrame(boucle)})();
+
+const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(70,1,.01,50);
+const rendu=new THREE.WebGLRenderer({alpha:true,antialias:true});
+rendu.xr.enabled=true;
+texture=new THREE.CanvasTexture(vue);
+texture.encoding=THREE.sRGBEncoding;texture.generateMipmaps=false;texture.minFilter=THREE.LinearFilter;
+rendu.outputEncoding=THREE.sRGBEncoding;
+const poses=[];
+
+for(let i=0;i<2;i++){
+  const m=rendu.xr.getController(i);
+  m.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3(0,0,-1.5)])));
+  m.addEventListener('select',()=>{
+    const p=new THREE.Mesh(new THREE.PlaneGeometry(1,vue.height/vue.width),
+      new THREE.MeshBasicMaterial({map:texture,transparent:true,alphaTest:.05,side:THREE.DoubleSide}));
+    p.position.set(0,0,-1.5).applyMatrix4(m.matrixWorld);
+    const c=new THREE.Vector3().setFromMatrixPosition(rendu.xr.getCamera().matrixWorld);
+    p.lookAt(c.x,p.position.y,c.z);
+    p.userData.aAncrer=true;scene.add(p);poses.push(p);
+  });
+  m.addEventListener('squeezestart',()=>{
+    const o=new THREE.Vector3().setFromMatrixPosition(m.matrixWorld);
+    const dir=new THREE.Vector3(0,0,-1).transformDirection(m.matrixWorld);
+    const t=new THREE.Raycaster(o,dir).intersectObjects(poses)[0];
+    if(!t)return;
+    const p=t.object;libere(p);p.userData.tenu=true;m.attach(p);m.userData.objet=p;
+  });
+  m.addEventListener('squeezeend',()=>{
+    const p=m.userData.objet;if(!p)return;
+    scene.attach(p);p.userData.tenu=false;p.userData.aAncrer=true;m.userData.objet=null;
+  });
+  m.addEventListener('connected',e=>m.userData.source=e.data);
+  scene.add(m);
+}
+
+function libere(p){
+  if(p.userData.ancre){p.userData.ancre.delete();p.userData.ancre=null}
+  p.userData.aAncrer=false;
+}
+function ancrer(frame){
+  const ref=rendu.xr.getReferenceSpace();
+  for(const p of poses){
+    const u=p.userData;
+    if(u.aAncrer&&frame.createAnchor){
+      u.aAncrer=false;
+      const q=p.quaternion,v=p.position;
+      const demande=u.demande=frame.createAnchor(new XRRigidTransform({x:v.x,y:v.y,z:v.z},{x:q.x,y:q.y,z:q.z,w:q.w}),ref);
+      demande.then(a=>{if(u.demande===demande&&!u.tenu)u.ancre=a;else a.delete()}).catch(()=>{});
+    }
+    if(u.ancre){
+      const pose=frame.getPose(u.ancre.anchorSpace,ref);
+      if(pose){p.position.copy(pose.transform.position);p.quaternion.copy(pose.transform.orientation)}
+    }
+  }
+}
+function supprimer(){
+  for(let i=0;i<2;i++){
+    const m=rendu.xr.getController(i),b=m.userData.source&&m.userData.source.gamepad&&m.userData.source.gamepad.buttons[4];
+    const appuie=!!(b&&b.pressed),p=m.userData.objet;
+    if(appuie&&!m.userData.avant&&p){m.remove(p);poses.splice(poses.indexOf(p),1);m.userData.objet=null}
+    m.userData.avant=appuie;
+  }
+}
+
+rendu.setAnimationLoop((temps,frame)=>{
+  if(!session)return;
+  dessiner();
+  if(frame){ancrer(frame);supprimer()}
+  const p=poses[poses.length-1];
+  if(p)for(const s of session.inputSources){
+    const y=s.gamepad&&s.gamepad.axes[3];
+    if(y&&Math.abs(y)>.2)p.scale.multiplyScalar(1-y*.02);
+  }
+  rendu.render(scene,camera);
+});
+
+$('ar').onclick=async()=>{
+  if(!video.src){$('etat').textContent='Choisis d’abord une vidéo.';return}
+  if(!navigator.xr){$('etat').textContent='Ouvre cette page en HTTPS dans le navigateur du Quest.';return}
+  try{
+    video.play();
+    rendu.xr.setReferenceSpaceType('local-floor');
+    session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['local-floor'],optionalFeatures:['anchors']});
+    session.addEventListener('end',()=>{
+      session=null;
+      poses.forEach(p=>scene.remove(p));poses.length=0;
+    });
+    await rendu.xr.setSession(session);
+  }catch(err){$('etat').textContent='La réalité mixte n’a pas démarré : '+err.message}
+};
+</script>
+</body>
+</html>
